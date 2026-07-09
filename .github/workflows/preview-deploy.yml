@@ -1,0 +1,171 @@
+name: Deploy PR Preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+
+    environment:
+      name: staging
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Exchange Debug Token for App Check JWT
+        env:
+          DEBUG_TOKEN: ${{ secrets.APP_CHECK_DEBUG_TOKEN }}
+          WEB_API_KEY: ${{ secrets.FIREBASE_STAGING_WEB_API_KEY }}
+          APP_ID: "1:509693592367:web:f00000000000000000"
+        run: |
+          EX_RESPONSE=$(curl -s -X POST \
+            "https://firebaseappcheck.googleapis.com/v1/projects/facerootz-for-all-staging/apps/$APP_ID:exchangeDebugToken?key=$WEB_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"debugToken\": \"$DEBUG_TOKEN\"}")
+          APP_CHECK_JWT=$(echo "$EX_RESPONSE" | jq -r '.token')
+          echo "APP_CHECK_TOKEN=$APP_CHECK_JWT" >> $GITHUB_ENV
+
+      - name: Run Silent SQL Connect Database Health Check
+        id: db_health
+        run: |
+          RESPONSE=$(curl -s -w "\n%{http_code}" \
+            -X POST \
+            -H "X-Firebase-AppCheck: $APP_CHECK_TOKEN" \
+            -H "Content-Type: application/json" \
+            "https://firebasedataconnect.googleapis.com/v1/projects/facerootz-for-all-staging/locations/us-central1/services/facerootz-service/connectors/default:execute" \
+            -d '{ "operationName": "GetDashboardStats" }')
+
+          HTTP_STATUS=$(echo "$RESPONSE" | tail -n 1)
+          JSON_BODY=$(echo "$RESPONSE" | sed '$d')
+
+          if [ "$HTTP_STATUS" -ne 200 ]; then
+            echo "❌ CRITICAL ERROR: SQL Connect returned HTTP $HTTP_STATUS"
+            exit 1
+          fi
+
+          MEMBER_COUNT=$(echo "$JSON_BODY" | jq '.data.familyNodes | length')
+          echo "🟢 SQL Connect is fully responsive. Found $MEMBER_COUNT registered family members."
+
+      - name: Run Non-Destructive Database Migrations
+        id: run_migrations
+        run: |
+          firebase dataconnect:sql:migrate --project facerootz-for-all-staging
+
+      - name: Build Frontend
+        run: npm run build
+
+      - name: Deploy to Firebase Hosting Preview
+        id: deploy_preview
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: '${{ secrets.GITHUB_TOKEN }}'
+          firebaseServiceAccount: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_FACEROOTZ_FOR_ALL_STAGING }}'
+          projectId: facerootz-for-all-staging
+          expires: 7d
+
+      - name: Install Playwright Browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Staging Integration Tests
+        id: run_e2e
+        env:
+          BASE_URL: ${{ steps.deploy_preview.outputs.details_url }}
+        run: |
+          npx playwright test
+
+      - name: Upload Playwright Test Results
+        if: always() && steps.run_e2e.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+      - name: Comment Preview URL on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const previewUrl = `https://pr-${context.issue.number}-facerootz-for-all-staging.web.app`;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## 🌳 Face Rootz Matters Preview\n\n**URL:** ${previewUrl}\n\n**Status:** ✅ Ready for testing\n\nThis preview will auto-expire in 7 days.`
+            });
+
+      - name: Resolve Slack ID Mention
+        id: resolve_slack
+        if: failure() && steps.run_e2e.outcome == 'failure'
+        env:
+          MAPPING: ${{ secrets.GITHUB_SLACK_MAPPING }}
+        run: |
+          SLACK_ID=$(echo "$MAPPING" | jq -r '."${{ github.actor }}"')
+          if [ "$SLACK_ID" != "null" ] && [ -n "$SLACK_ID" ]; then
+            echo "MENTION=<@$SLACK_ID>" >> $GITHUB_ENV
+          else
+            echo "MENTION=${{ github.actor }}" >> $GITHUB_ENV
+          fi
+
+      - name: Notify Slack on E2E Failure
+        if: failure() && steps.run_e2e.outcome == 'failure'
+        run: |
+          SHORT_SHA=$(echo "${{ github.event.pull_request.head.sha || github.sha }}" | cut -c1-7)
+          PR_URL="https://github.com/${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
+          SLACK_ID=$(echo '${{ secrets.GITHUB_SLACK_MAPPING }}' | jq -r '."${{ github.actor }}"')
+
+          if [ "$SLACK_ID" != "null" ] && [ -n "$SLACK_ID" ]; then
+            curl -X POST -H "Authorization: Bearer ${{ secrets.SLACK_BOT_TOKEN }}" \
+              -H "Content-type: application/json" \
+              --data "{
+                \"channel\": \"$SLACK_ID\",
+                \"username\": \"Playwright Tester\",
+                \"icon_emoji\": \":microscope:\",
+                \"blocks\": [
+                  {
+                    \"type\": \"section\",
+                    \"text\": {
+                      \"type\": \"mrkdwn\",
+                      \"text\": \"🔴 *Playwright Integration Tests FAILED on Staging!* 🔴\"
+                    }
+                  },
+                  {
+                    \"type\": \"section\",
+                    \"fields\": [
+                      { \"type\": \"mrkdwn\", \"text\": \"*Author:* $MENTION\" },
+                      { \"type\": \"mrkdwn\", \"text\": \"*Commit:* \`$SHORT_SHA\`\" },
+                      { \"type\": \"mrkdwn\", \"text\": \"*Pull Request:* <$PR_URL|#${{ github.event.pull_request.number }}>\" }
+                    ]
+                  },
+                  {
+                    \"type\": \"actions\",
+                    \"elements\": [
+                      {
+                        \"type\": \"button\",
+                        \"text\": {
+                          \"type\": \"plain_text\",
+                          \"text\": \"🔍 View Failed Test Log\",
+                          \"emoji\": true
+                        },
+                        \"style\": \"danger\",
+                        \"url\": \"https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\"
+                      }
+                    ]
+                  }
+                ]
+              }" https://slack.com/api/chat.postMessage
+          fi
